@@ -87,18 +87,19 @@ struct CoordinatorConfig {
   var settleCapMs = 2000
   var presencePollMs = 50
   var presenceDeadlineMs = 2000
+  var maxStartAttempts = 2
   static let `default` = CoordinatorConfig()
 }
 
 final class OidcFlowCoordinator {
   private final class Active {
     let flowId: String
+    let attempt: Int
     let req: FlowRequest
     let handle: SessionHandle
     let baseline: PresentedSnapshot
     let startedAt: TimeInterval
     var sawSheet = false
-    var reportedMissing = false
     // A cancel was requested before the sheet appeared. cancel() on a session
     // whose sheet is not on screen yet does not stop the sheet from appearing
     // later, and it then stays up (measured on iOS 26.5), so the cancel is
@@ -106,10 +107,11 @@ final class OidcFlowCoordinator {
     var cancelPending = false
     var presenceTimer: Cancellable?
     init(
-      flowId: String, req: FlowRequest, handle: SessionHandle,
+      flowId: String, attempt: Int, req: FlowRequest, handle: SessionHandle,
       baseline: PresentedSnapshot, startedAt: TimeInterval
     ) {
       self.flowId = flowId
+      self.attempt = attempt
       self.req = req
       self.handle = handle
       self.baseline = baseline
@@ -127,9 +129,12 @@ final class OidcFlowCoordinator {
     var cleanCount = 0
     var tick: Cancellable?
     let req: FlowRequest
+    let attempt: Int
     let result: Result<String?, CoordinatorError>
+    let retry: Bool
     init(
-      from a: Active, result: Result<String?, CoordinatorError>, settleStart: TimeInterval
+      from a: Active, result: Result<String?, CoordinatorError>, retry: Bool,
+      settleStart: TimeInterval
     ) {
       flowId = a.flowId
       handle = a.handle
@@ -137,7 +142,9 @@ final class OidcFlowCoordinator {
       startedAt = a.startedAt
       sawSheet = a.sawSheet
       req = a.req
+      attempt = a.attempt
       self.result = result
+      self.retry = retry
       self.settleStart = settleStart
     }
   }
@@ -202,7 +209,7 @@ final class OidcFlowCoordinator {
       events.emit("warning", flowId: id, ["code": "waitingForDismissal"])
       return
     }
-    begin(id, req)
+    begin(id, req, attempt: 1)
   }
 
   /// cancelApple: only a queued or active flow. Never a settling one (its
@@ -232,7 +239,7 @@ final class OidcFlowCoordinator {
     if let s = settling {
       settling = nil
       s.tick?.cancel()
-      s.req.reply(s.result)
+      s.req.reply(s.retry ? .failure(.cancelled) : s.result)
     }
   }
 
@@ -252,14 +259,14 @@ final class OidcFlowCoordinator {
 
   // MARK: start
 
-  private func begin(_ id: String, _ req: FlowRequest) {
+  private func begin(_ id: String, _ req: FlowRequest, attempt: Int) {
     let baseline = probe.snapshot()
     let handle = factory.make(req) { [weak self] r in
       // The adapter guarantees main-thread delivery.
-      self?.completed(id, r)
+      self?.completed(id, attempt, r)
     }
     let a = Active(
-      flowId: id, req: req, handle: handle, baseline: baseline,
+      flowId: id, attempt: attempt, req: req, handle: handle, baseline: baseline,
       startedAt: scheduler.now())
     active = a
     if !handle.start() {
@@ -274,13 +281,15 @@ final class OidcFlowCoordinator {
       pumpQueue()
       return
     }
-    events.emit(
-      "opened", flowId: id,
-      [
-        "sessionType": req.preferEphemeral ? "ephemeral" : "standard",
-        "captureMode": "asWebAuthenticationSession",
-      ])
-    armFlowTimer(id, req.opts)
+    if attempt == 1 {
+      events.emit(
+        "opened", flowId: id,
+        [
+          "sessionType": req.preferEphemeral ? "ephemeral" : "standard",
+          "captureMode": "asWebAuthenticationSession",
+        ])
+      armFlowTimer(id, req.opts)
+    }
     if probe.isActive { pollPresence(a) }
   }
 
@@ -313,33 +322,33 @@ final class OidcFlowCoordinator {
       // session shows a consent alert the probe cannot see (review of #504).
       if a.req.preferEphemeral && waitedMs >= self.config.presenceDeadlineMs {
         self.presentationMissing(a)
+      } else {
+        self.pollPresence(a)
       }
-      if self.active === a { self.pollPresence(a) }
     }
   }
 
-  /// The sheet has not appeared by the deadline. A slow first presentation (a
-  /// cold SafariViewService) can still bring it, and cancel() does not stop a
-  /// sheet that has not appeared yet, so neither a cancel nor a second start is
-  /// safe: either leaves a sheet up without a live session. The flow keeps
-  /// waiting; the flow timer or a newer request ends it. Only a flow that a
-  /// newer request already superseded ends here, so that request can start.
   private func presentationMissing(_ a: Active) {
     guard active === a, !a.sawSheet else { return }
-    if !a.reportedMissing {
-      a.reportedMissing = true
-      events.emit("warning", flowId: a.flowId, ["code": "presentationNotObserved"])
-    }
-    guard a.cancelPending else { return }
+    events.emit(
+      "warning", flowId: a.flowId, ["code": "presentationNotObserved", "attempt": a.attempt])
     a.handle.cancel()
-    events.emit("cancelled", flowId: a.flowId, [:])
-    retire(a, result: .failure(.cancelled))
+    if a.cancelPending {
+      events.emit("cancelled", flowId: a.flowId, [:])
+      retire(a, result: .failure(.cancelled))
+    } else if a.attempt < config.maxStartAttempts {
+      retire(a, result: .failure(.cancelled), retry: true)
+    } else {
+      let msg = "system sheet was not presented"
+      events.emit("failed", flowId: a.flowId, ["error": ["kind": "startFailed", "message": msg]])
+      retire(a, result: .failure(.startFailed(msg)))
+    }
   }
 
   // MARK: completion and settle gate
 
-  private func completed(_ id: String, _ r: Result<URL?, NSError>) {
-    guard let a = active, a.flowId == id else { return }
+  private func completed(_ id: String, _ attempt: Int, _ r: Result<URL?, NSError>) {
+    guard let a = active, a.flowId == id, a.attempt == attempt else { return }
     events.emitCompletion(flowId: id, r)
     switch r {
     case .success(let url): retire(a, result: .success(url?.absoluteString))
@@ -347,11 +356,13 @@ final class OidcFlowCoordinator {
     }
   }
 
-  private func retire(_ a: Active, result: Result<String?, CoordinatorError>) {
+  private func retire(
+    _ a: Active, result: Result<String?, CoordinatorError>, retry: Bool = false
+  ) {
     active = nil
     a.presenceTimer?.cancel()
-    cancelFlowTimer()
-    let s = Settling(from: a, result: result, settleStart: scheduler.now())
+    if !retry { cancelFlowTimer() }
+    let s = Settling(from: a, result: result, retry: retry, settleStart: scheduler.now())
     settling = s
     if !probe.isActive {
       finishSettling()
@@ -405,14 +416,26 @@ final class OidcFlowCoordinator {
         "warning", flowId: s.flowId,
         ["code": "settled", "waitedMs": waitedMs, "capped": capped])
     }
-    s.req.reply(s.result)  // the previous Future completes FIRST
+    if s.retry {
+      if queued != nil {
+        // A newer request supersedes the retry: it never presented.
+        events.emit("cancelled", flowId: s.flowId, [:])
+        cancelFlowTimer()
+        s.req.reply(.failure(.cancelled))
+      } else {
+        begin(s.flowId, s.req, attempt: s.attempt + 1)
+        return
+      }
+    } else {
+      s.req.reply(s.result)  // the previous Future completes FIRST
+    }
     pumpQueue()
   }
 
   private func pumpQueue() {
     guard settling == nil, active == nil, let q = queued else { return }
     queued = nil
-    begin(q.flowId, q.req)
+    begin(q.flowId, q.req, attempt: 1)
   }
 
   // MARK: timeout
