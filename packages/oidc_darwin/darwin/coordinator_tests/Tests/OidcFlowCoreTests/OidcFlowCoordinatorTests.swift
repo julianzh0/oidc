@@ -339,33 +339,36 @@ final class OidcFlowCoordinatorTests: XCTestCase {
     XCTAssertEqual(r.events.events.filter { $0.type == "timeout" }.count, 0)
   }
 
-  func testS11WatchdogRetryThenSuccess() {
+  func testLateSheetAfterDeadlineStartsNoSecondSession() {
+    // A cold first presentation can take longer than the deadline. cancel()
+    // does not stop a sheet that has not appeared yet, so a second start
+    // would put a second sheet over it.
     let r = Rig()
     r.request("A")
     r.clock.advance(2100)
-    XCTAssertEqual(r.events.warnings("presentationNotObserved"), 1)
-    XCTAssertEqual(r.factory.handles[0].cancelCount, 1)
-    r.clock.advance(400)
-    XCTAssertEqual(r.factory.handles.count, 2, "retry started after settle")
-    r.probe.presented = [Sheet()]
-    r.clock.advance(100)
-    r.factory.handles[1].complete(Rig.redirect)
+    r.probe.presented = [Sheet()]  // the first sheet arrives late
+    r.clock.advance(500)
+    XCTAssertEqual(r.factory.handles.count, 1, "one session, one sheet")
+    XCTAssertEqual(r.factory.handles[0].cancelCount, 0)
+    r.factory.handles[0].complete(Rig.redirect)
     r.probe.presented = []
     r.clock.advance(300)
-    XCTAssertEqual(r.replies["A"], 1)
     XCTAssertNotNil(r.log.index("reply:A:ok:app://cb?code=1"))
-    // stale completion of attempt 1 is ignored (S13)
-    r.factory.handles[0].complete(Rig.redirect)
     XCTAssertEqual(r.replies["A"], 1)
   }
 
-  func testS11bTwoMissesStartFailed() {
+  func testS11bSheetNeverShowsKeepsOneSessionUntilSuperseded() {
     let r = Rig()
     r.request("A")
-    r.clock.advance(2100 + 400 + 2100 + 400)
-    XCTAssertEqual(r.factory.handles.count, 2)
-    XCTAssertNotNil(r.log.index("reply:A:startFailed"))
-    XCTAssertEqual(r.replies["A"], 1)
+    r.clock.advance(10_000)
+    XCTAssertEqual(r.factory.handles.count, 1)
+    XCTAssertEqual(r.factory.handles[0].cancelCount, 0)
+    XCTAssertEqual(r.events.warnings("presentationNotObserved"), 1)
+    XCTAssertNil(r.replies["A"])
+    r.request("B")  // a new tap ends the stuck flow and starts its own
+    r.clock.advance(500)
+    XCTAssertNotNil(r.log.index("reply:A:cancelled"))
+    XCTAssertNotNil(r.factory.last("B"))
   }
 
   func testS11cSightingDisablesWatchdog() {
